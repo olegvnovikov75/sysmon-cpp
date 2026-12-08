@@ -1,4 +1,5 @@
 #include "api.h"
+#include "json_mini.h"
 
 #include <cstdio>
 #include <cstring>
@@ -133,6 +134,7 @@ std::string collector_to_json(const Collector& c) {
         if (i) j += ",";
         j += "{\"port\":" + jnum(l.port) + ",";
         j += "\"engine\":\"" + jesc(l.engine) + "\",";            // v2.2: llama | strata
+        j += "\"state\":" + jnum(l.state) + ",";   // v2.4: состояние службы (0..4), цвет подбирает панель
         j += "\"model_name\":\"" + jesc(l.model_name) + "\",";
         j += "\"ctx_limit\":" + jnum(l.ctx_limit) + ",";
         j += "\"ctx_used\":" + jnum(l.ctx_used) + ",";
@@ -161,146 +163,33 @@ std::string collector_to_json(const Collector& c) {
         j += "\"moe_auto_slots\":" + jnum(l.moe_auto_slots) + ",";
         j += "\"moe_vram_free_gb\":" + jnum(l.moe_vram_free_gib) + "}";
     }
-    j += "]}";
+    j += "]";   // закрыли список моделей — события идут отдельным разделом
+    // v2.4: события разбора (кольцо; в выдачу — последние 200) и сведения о файле правил
+    j += ",\"events\":[";
+    const std::deque<SysEvent>& evs = sysmon_events();
+    size_t nachalo = (evs.size() > 200) ? (evs.size() - 200) : 0;
+    for (size_t i = nachalo; i < evs.size(); i++) {
+        const SysEvent& e = evs[i];
+        if (i > nachalo) j += ",";
+        j += "{\"at\":\"" + jesc(e.at) + "\",\"at_wall\":" + std::to_string((long long)e.at_wall) +
+             ",\"kind\":\"" + jesc(e.kind) + "\",\"port\":" + std::to_string(e.port) +
+             ",\"model\":\"" + jesc(e.model) + "\",\"detail\":\"" + jesc(e.detail) + "\"}";
+    }
+    j += "]";
+    const ParseSpec& sp = sysmon_spec();
+    j += ",\"parse_spec\":{\"file\":\"" + jesc(sp.path) + "\",\"loaded\":" + (sp.loaded ? "true" : "false") +
+         ",\"version\":" + std::to_string(sp.version) + ",\"rules\":" + std::to_string((int)sp.rules.size()) +
+         ",\"watch\":" + std::to_string((int)sp.watch.size()) + ",\"cap\":" + std::to_string(sp.event_cap) +
+         ",\"error\":\"" + jesc(sp.osh) + "\"}";
+    j += "}";
     return j;
 }
 
 // ---------- JSON: минимальный парсер (рекурсивный спуск) ----------
 
 namespace {
-
-struct JVal {
-    enum T { NUL, NUM, STR, ARR, OBJ } t = NUL;
-    double num = 0.0;
-    std::string str;
-    std::vector<JVal> arr;
-    std::vector<std::pair<std::string, JVal>> obj;
-
-    const JVal* find(const std::string& k) const {
-        for (const auto& kv : obj) if (kv.first == k) return &kv.second;
-        return nullptr;
-    }
-    double getnum(const std::string& k, double dflt) const {
-        const JVal* v = find(k);
-        return (v && v->t == NUM) ? v->num : dflt;
-    }
-    std::string getstr(const std::string& k) const {
-        const JVal* v = find(k);
-        return (v && v->t == STR) ? v->str : "";
-    }
-};
-
-class JParser {
-public:
-    explicit JParser(const std::string& s) : s_(s) {}
-    bool parse(JVal& out) {
-        skipws();
-        out = value();
-        skipws();
-        return ok_ && pos_ == s_.size();
-    }
-private:
-    const std::string& s_;
-    size_t pos_ = 0;
-    bool ok_ = true;
-
-    void skipws() {
-        while (pos_ < s_.size() && isspace((unsigned char)s_[pos_])) pos_++;
-    }
-
-    bool string(std::string& out) {
-        if (pos_ >= s_.size() || s_[pos_] != '"') { ok_ = false; return false; }
-        pos_++;
-        out.clear();
-        while (pos_ < s_.size()) {
-            char c = s_[pos_++];
-            if (c == '"') return true;
-            if (c == '\\' && pos_ < s_.size()) {
-                char e = s_[pos_++];
-                switch (e) {
-                    case '"': out += '"'; break;
-                    case '\\': out += '\\'; break;
-                    case '/': out += '/'; break;
-                    case 'n': out += '\n'; break;
-                    case 'r': out += '\r'; break;
-                    case 't': out += '\t'; break;
-                    case 'u':
-                        if (pos_ + 4 <= s_.size()) {
-                            int cp = (int)std::stoul(s_.substr(pos_, 4), nullptr, 16);
-                            pos_ += 4;
-                            if (cp < 0x80) out += (char)cp;
-                            else if (cp < 0x800) {
-                                out += (char)(0xC0 | (cp >> 6));
-                                out += (char)(0x80 | (cp & 0x3F));
-                            } else {
-                                out += (char)(0xE0 | (cp >> 12));
-                                out += (char)(0x80 | ((cp >> 6) & 0x3F));
-                                out += (char)(0x80 | (cp & 0x3F));
-                            }
-                        }
-                        break;
-                    default: out += e;
-                }
-            } else {
-                out += c;
-            }
-        }
-        ok_ = false;
-        return false;
-    }
-
-    JVal value() {
-        JVal v;
-        skipws();   // v2.0 FIX: ведущие пробелы — иначе JSON с отступами (не compактный) падал
-        if (!ok_ || pos_ >= s_.size()) { ok_ = false; return v; }
-        char c = s_[pos_];
-        if (c == '{') {
-            v.t = JVal::OBJ; pos_++;
-            skipws();
-            if (pos_ < s_.size() && s_[pos_] == '}') { pos_++; return v; }
-            while (ok_) {
-                skipws();
-                std::string key;
-                if (!string(key)) break;
-                skipws();
-                if (pos_ >= s_.size() || s_[pos_] != ':') { ok_ = false; break; }
-                pos_++;
-                v.obj.push_back({key, value()});
-                skipws();
-                if (pos_ < s_.size() && s_[pos_] == ',') { pos_++; continue; }
-                if (pos_ < s_.size() && s_[pos_] == '}') { pos_++; break; }
-                ok_ = false; break;
-            }
-            return v;
-        }
-        if (c == '[') {
-            v.t = JVal::ARR; pos_++;
-            skipws();
-            if (pos_ < s_.size() && s_[pos_] == ']') { pos_++; return v; }
-            while (ok_) {
-                v.arr.push_back(value());
-                skipws();
-                if (pos_ < s_.size() && s_[pos_] == ',') { pos_++; continue; }
-                if (pos_ < s_.size() && s_[pos_] == ']') { pos_++; break; }
-                ok_ = false; break;
-            }
-            return v;
-        }
-        if (c == '"') { v.t = JVal::STR; string(v.str); return v; }
-        // число / true / false / null
-        size_t a = pos_;
-        while (pos_ < s_.size() && s_[pos_] != ',' && s_[pos_] != '}' &&
-               s_[pos_] != ']' && !isspace((unsigned char)s_[pos_])) pos_++;
-        std::string tok = s_.substr(a, pos_ - a);
-        if (tok == "null") { v.t = JVal::NUL; return v; }
-        if (tok == "true")  { v.t = JVal::NUM; v.num = 1; return v; }
-        if (tok == "false") { v.t = JVal::NUM; v.num = 0; return v; }
-        try { v.t = JVal::NUM; v.num = std::stod(tok); }
-        catch (...) { ok_ = false; }
-        return v;
-    }
-};
-
+using jsonmini::JVal;
+using jsonmini::JParser;
 } // namespace
 
 bool json_to_collector(const std::string& json, Collector& out, std::string& err) {
@@ -418,6 +307,7 @@ bool json_to_collector(const std::string& json, Collector& out, std::string& err
             ls.last_truncated = (int)e.getnum("last_truncated", -1);   // v1.9: №task/trunc из лога
             ls.task_live = e.getnum("task_live", 0) != 0;              // v1.12 (старый удалённый — как пауза)
             ls.task_n_live = (int)e.getnum("task_n_live", ls.ctx_used);
+            ls.state = (int)e.getnum("state", 0);                  // v2.4 (у старого сервера — 0)
             ls.active = e.getstr("active");                            // v2.0: gen/prefill/"
             ls.rss_gb = e.getnum("rss_gb", -1);                        // v2.2
             ls.swap_gb = e.getnum("swap_gb", -1);
@@ -525,6 +415,27 @@ static size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* ud) {
     std::string* s = static_cast<std::string*>(ud);
     s->append(ptr, size * nmemb);
     return size * nmemb;
+}
+
+bool http_get(const std::string& url, std::string& telo, std::string& osh, int* kod_otveta) {
+    telo.clear();
+    CURL* curl = curl_easy_init();
+    if (!curl) { osh = "curl не поднялся"; return false; }
+    std::string body;
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 1500L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 800L);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    if (kod_otveta) *kod_otveta = (int)code;      // 0 — соединения не было вовсе
+    if (rc != CURLE_OK) { osh = curl_easy_strerror(rc); return false; }
+    if (code / 100 != 2) { osh = "ответ " + std::to_string(code); return false; }
+    telo = body;
+    return true;
 }
 
 bool fetch_remote(const std::string& hostport, Collector& out, std::string& err) {

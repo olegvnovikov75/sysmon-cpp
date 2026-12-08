@@ -1,4 +1,5 @@
 #include <iostream>
+#include <sys/stat.h>
 #include <string>
 #include <csignal>
 #include <cstdlib>
@@ -62,6 +63,7 @@ int main(int argc, char* argv[]) {
     int interval = 2;
     int port = API_PORT_DEFAULT;
     std::string ip;
+    std::string put_pravil;   // v2.4: sysmon-parse.json
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -81,6 +83,8 @@ int main(int argc, char* argv[]) {
                 port = std::atoi(argv[++i]);
                 if (port < 1 || port > 65535) port = API_PORT_DEFAULT;
             }
+        } else if (a == "--parse" || a == "-P") {
+            if (i + 1 < argc) put_pravil = argv[++i];      // v2.4: файл правил разбора
         } else if (a == "--help") {
             usage();
             return 0;
@@ -90,6 +94,27 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+
+    // v2.4: если файл правил не указан, ищем его рядом с бинарником
+    if (put_pravil.empty()) {
+        std::string prog = argv[0];
+        size_t slash = prog.find_last_of('/');
+        std::string katalog = (slash == std::string::npos) ? std::string(".") : prog.substr(0, slash);
+        put_pravil = katalog + "/sysmon-parse.json";
+        // v2.4 (Шеф 08.12 12:0x): бинарник могут запускать из ~/.local/bin, а файл правил
+        // лежит рядом с домашней копией — ищем в обоих местах, иначе правила и пояс теряются
+        {
+            struct stat st;
+            if (stat(put_pravil.c_str(), &st) != 0) {
+                const char* home = getenv("HOME");
+                if (home) {
+                    std::string zapas = std::string(home) + "/sysmon-parse.json";
+                    if (stat(zapas.c_str(), &st) == 0) put_pravil = zapas;
+                }
+            }
+        }
+    }
+    sysmon_set_spec_path(put_pravil);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);

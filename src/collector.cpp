@@ -1,6 +1,9 @@
+#include "api.h"
 #include "collector.h"
+#include "json_mini.h"
 
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <thread>
 #include <chrono>
@@ -123,6 +126,7 @@ std::string primary_ip(const std::string& peer) {
 // Свежесть маркеров определяет активную фазу модели (жёлтый gen/prefill в TUI).
 struct LlmLogState {
     long long offset = 0;              // обработанные байты файла
+    bool prochitano = false;         // v2.4: был ли уже первый прочитанный проход
     int ctx_used = 0;
     int last_task = 0;
     int last_truncated = -1;
@@ -148,6 +152,189 @@ struct LlmLogState {
     int moe_auto_slots = 0;                     // v2.3: сколько обещал «expert cache auto»
     double moe_vram_free_mib = -1.0;            // свободный остаток VRAM
 };
+
+static void primenit_zonu(const std::string& zona);                     // v2.4: часовой пояс из файла правил
+static double steady_now();                                           // v2.4: опережающее объявление
+static double parse_num_at(const std::string& l, size_t pos);
+static double parse_num_before(const std::string& l, size_t pos);   // (определения ниже по файлу)
+
+// ---------- v2.4 (слово Шефа 08.12.2026 09:36): правила разбора в файле, события в кольце ----------
+// Код знает только словарь полей и словарь событий. Что искать в журнале и как читать
+// число — читается из sysmon-parse.json; новый движок или новая строка лога = правка файла.
+static ParseSpec g_spec;
+static std::string g_spec_path;
+static std::deque<SysEvent> g_events;
+static std::map<int, std::string> g_seen_models;   // порт → имя модели: появление и исчезновение
+
+void sysmon_set_spec_path(const std::string& put) { g_spec_path = put; }
+
+static void spec_reload_if_changed() {
+    if (g_spec_path.empty()) return;
+    static double probovalis = 0.0;
+    static time_t metka_vremeni = 0;
+    double now = steady_now();
+    if (now - probovalis < 5.0) return;      // не чаще раза в 5 секунд
+    probovalis = now;
+    struct stat st;
+    if (stat(g_spec_path.c_str(), &st) != 0) {
+        if (g_spec.loaded) { g_spec.loaded = false; g_spec.osh = "файл правил исчез: " + g_spec_path; }
+        return;
+    }
+    if (g_spec.loaded && st.st_mtime == metka_vremeni) return;
+    metka_vremeni = st.st_mtime;
+    ParseSpec novy;
+    if (spec_load(g_spec_path, novy)) { g_spec = novy; primenit_zonu(novy.zona); }
+    else { g_spec.loaded = false; g_spec.osh = novy.osh; }
+}
+
+// локализация времени: пояс берётся из файла правил (слово Шефа 08.12.2026 11:33) —
+// машина может жить в UTC (ИКС-99), а выдача обязана быть по Москве, как в настройках ПК
+static void primenit_zonu(const std::string& zona) {
+    static std::string nyne;
+    if (zona == nyne) return;
+    nyne = zona;
+    if (zona.empty()) { unsetenv("TZ"); }
+    else { setenv("TZ", zona.c_str(), 1); }
+    tzset();
+}
+
+static std::string vremya_msk_string() {
+    time_t t = time(nullptr);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char tb[32];
+    strftime(tb, sizeof(tb), "%d.%m.%Y %H:%M:%S", &tmv);
+    return tb;
+}
+
+void sysmon_event(const std::string& vid, int port, const std::string& model, const std::string& podrobnosti) {
+    SysEvent e;
+    e.at_wall = (double)time(nullptr);
+    e.at = vremya_msk_string();          // время машины; ИКС-99 живёт в UTC — мерку даёт поле tz
+    e.kind = vid; e.port = port; e.model = model; e.detail = podrobnosti;
+    g_events.push_back(e);
+    int kap = (g_spec.loaded && g_spec.event_cap > 0) ? g_spec.event_cap : 500;
+    while ((int)g_events.size() > kap) g_events.pop_front();
+}
+
+const std::deque<SysEvent>& sysmon_events() { return g_events; }
+const ParseSpec& sysmon_spec() { return g_spec; }
+
+// поле по имени: имя → куда положить число. Неизвестное имя = false (правило ничего не ломает)
+// то же для готовой записи модели (мера по api самой модели)
+static bool stats_put(LLMStats& l, const std::string& pole, double zn) {
+    if (pole == "ctx_used") l.ctx_used = (int)zn;
+    else if (pole == "ctx_limit") l.ctx_limit = (int)zn;
+    else if (pole == "gen_tps") l.gen_tps = zn;
+    else if (pole == "prefill2_tps") l.prefill2_tps = zn;
+    else if (pole == "cache_reuse_percent") l.cache_reuse_percent = zn;
+    else if (pole == "spec_accept_percent") l.spec_accept_percent = zn;
+    else if (pole == "last_task") l.last_task = (int)zn;
+    else if (pole == "last_truncated") l.last_truncated = (int)zn;
+    else if (pole == "moe_cache_slots") l.moe_cache_slots = (int)zn;
+    else if (pole == "moe_total") l.moe_total = (int)zn;
+    else return false;
+    return true;
+}
+
+// значение по пути вида «live.gen_tps» из чужого json (точки — спуск по объектам)
+static double json_put_ponem(const jsonmini::JVal& koren, const std::string& put) {
+    const jsonmini::JVal* te = &koren;
+    size_t pos = 0;
+    while (true) {
+        size_t tog = put.find('.', pos);
+        std::string imya = put.substr(pos, (tog == std::string::npos) ? std::string::npos : tog - pos);
+        te = te->find(imya.c_str());
+        if (!te) return -1.0;
+        if (tog == std::string::npos) break;
+        pos = tog + 1;
+        if (te->t != jsonmini::JVal::OBJ) return -1.0;
+    }
+    return (te->t == jsonmini::JVal::NUM) ? te->num : -1.0;
+}
+
+static bool spec_put(LlmLogState& s, const std::string& pole, double zn) {
+    if (pole == "ctx_used") s.ctx_used = (int)zn;
+    else if (pole == "last_task") s.last_task = (int)zn;
+    else if (pole == "last_truncated") s.last_truncated = (int)zn;
+    else if (pole == "live_prompt") s.live_prompt = (int)zn;
+    else if (pole == "live_gen") s.live_gen = (int)zn;
+    else if (pole == "gen_tps") s.gen_tps = zn;
+    else if (pole == "prefill2_tps") s.prefill2_tps = zn;
+    else if (pole == "cache_reuse_percent") s.cache_reuse_percent = zn;
+    else if (pole == "spec_accept_percent") s.spec_accept_percent = zn;
+    else if (pole == "moe_resident") s.moe_resident = (int)zn;
+    else if (pole == "moe_total") s.moe_total = (int)zn;
+    else if (pole == "moe_cpu_prefill") s.moe_cpu_prefill = (int)zn;
+    else if (pole == "moe_cache_gib") s.moe_cache_gib = zn;
+    else if (pole == "moe_cache_slots") s.moe_cache_slots = (int)zn;
+    else if (pole == "moe_auto_slots") s.moe_auto_slots = (int)zn;
+    else if (pole == "moe_vram_free_mib") s.moe_vram_free_mib = zn;
+    else if (pole == "moe_place") s.moe_place = (zn > 0) ? "GPU" : "host";
+    else return false;
+    return true;
+}
+
+// применяет правила файла к одной строке журнала. Возвращает, сколько полей заполнено.
+static int apply_spec_rules(LlmLogState& s, const std::string& l, const std::string& metka, int port, bool prigonka) {
+    int sdelano = 0;
+    for (const auto& r : g_spec.rules) {
+        size_t p = l.find(r.anchor);
+        if (p == std::string::npos) continue;
+        double zn = 0.0;
+        bool est_chislo = true;
+        if (r.number == "нет" || r.number.empty()) {
+            est_chislo = false;
+        } else if (r.number == "сразу") {
+            zn = parse_num_at(l, p + r.anchor.size());
+        } else if (r.number.size() > 7 && r.number.compare(0, 7, "символ:") == 0) {
+            size_t ot = l.find(r.number[7], p + r.anchor.size());
+            zn = (ot == std::string::npos) ? 0.0 : parse_num_at(l, ot + 1);
+        } else if (r.number.size() > 6 && r.number.compare(0, 6, "после:") == 0) {
+            // число сразу после указанного куска строки (например «of» в «19,776 of 24,030 tokens»)
+            std::string token = r.number.substr(6);
+            size_t ot = l.find(token, p + r.anchor.size());
+            zn = (ot == std::string::npos) ? 0.0 : parse_num_at(l, ot + token.size());
+        } else if (r.number.size() > 6 && r.number.compare(0, 6, "перед:") == 0) {
+            std::string token = r.number.substr(6);
+            size_t ot = l.find(token, p + r.anchor.size());
+            zn = (ot == std::string::npos) ? 0.0 : parse_num_before(l, ot);
+        } else {
+            zn = parse_num_at(l, p + r.anchor.size());
+        }
+        if (est_chislo) {
+            zn *= r.scale;
+            if (zn < r.minv || zn > r.maxv) continue;      // число не похоже на правду — правило молчит
+            if (!r.target.empty() && !spec_put(s, r.target, zn)) continue;
+            sdelano++;
+        }
+        if (!r.event.empty() && prigonka) continue;   // v2.4: при начальной прочитке всего журнала
+                                                     // события не поднимаем: это история, а не событие
+        if (!r.event.empty()) {
+            // одно и то же событие об одной модели не пишем чаще, чем задано файлом:
+            // живые строки предзаполнения идут каждая секунда, кольцо забилось бы ими
+            static std::map<std::pair<int, std::string>, double> posledniy_vypusk;
+            double kap_povtora = (g_spec.loaded && g_spec.povtor_sek >= 0) ? (double)g_spec.povtor_sek : 10.0;
+            auto klyuch = std::make_pair(port, r.event);
+            double nowm = steady_now();
+            auto it = posledniy_vypusk.find(klyuch);
+            if (kap_povtora > 0 && it != posledniy_vypusk.end() && (nowm - it->second) < kap_povtora) continue;
+            posledniy_vypusk[klyuch] = nowm;
+
+            std::string podrob = r.note;
+            if (est_chislo) {
+                char b[64];
+                // читаемое число: целые без показателя, дробные — до трёх знаков
+                if (zn == (double)(long long)zn && zn > -1e15 && zn < 1e15) snprintf(b, sizeof(b), "%lld", (long long)zn);
+                else snprintf(b, sizeof(b), "%.3f", zn);
+                if (!podrob.empty()) podrob += " · ";
+                podrob += b;
+            }
+            sysmon_event(r.event, port, metka, podrob);
+        }
+    }
+    return sdelano;
+}
 
 static double steady_now() {
     return std::chrono::duration<double>(
@@ -391,7 +578,8 @@ static std::string build_moe_line(const LlmLogState& s) {
     return out;
 }
 
-static void apply_log_line(LlmLogState& s, const std::string& l, double now) {
+static void apply_log_line(LlmLogState& s, const std::string& l, double now,
+                             const std::string& metka, int port, bool prigonka) {
     size_t p;
     note_task_id(s, l);   // v1.11: живой № задачи
     apply_moe_line(s, l); // v2.2: MOE-разметка Strata
@@ -574,10 +762,14 @@ static void apply_log_line(LlmLogState& s, const std::string& l, double now) {
             if (v >= 0 && v <= 1.0001) s.cache_reuse_percent = 100.0 * v;
         }
     }
+    // v2.4: сначала отработали зашитые якоря, теперь файл правил — он главный,
+    // если описывает ту же строку (переопределяет поле и даёт событие)
+    if (g_spec.loaded) apply_spec_rules(s, l, metka, port, prigonka);
 }
 
 // дочитать файл лога от сохранённого offset до конца (ротация — перечитать с начала)
-static void update_llm_log(LlmLogState& s, const std::string& path) {
+static void update_llm_log(LlmLogState& s, const std::string& path,
+                            const std::string& metka, int port) {
     if (path.empty()) return;
     struct stat st0;
     if (stat(path.c_str(), &st0) != 0) return;
@@ -597,11 +789,13 @@ static void update_llm_log(LlmLogState& s, const std::string& path) {
     if (fseeko(f, (off_t)s.offset, SEEK_SET) != 0) { fclose(f); return; }
 #endif
     double now = steady_now();
+    bool prigonka = !s.prochitano;      // v2.4: первый заход — читаем историю, события с неё не пишем
+    s.prochitano = true;
     char buf[8192];
     long long pos = s.offset;
     while (fgets(buf, sizeof(buf), f)) {
         size_t n = strlen(buf);
-        apply_log_line(s, buf, now);
+        apply_log_line(s, buf, now, metka, port, prigonka);
         pos += (long long)n;
     }
     s.offset = pos;
@@ -1498,6 +1692,7 @@ static std::string arg_value(const std::vector<std::string>& args, const std::ve
 
 void Collector::collect_llm() {
     llms.clear();
+    spec_reload_if_changed();   // v2.4: файл правил можно править на ходу
 
     DIR* proc = opendir("/proc");
     if (!proc) return;
@@ -1534,9 +1729,12 @@ void Collector::collect_llm() {
             bool docker_run = (args.size() >= 2 && basename_of(args[0]) == "docker" && args[1] == "run");
             bool looks_llm = (raw.find("--alias") != std::string::npos || raw.find(".gguf") != std::string::npos);
             if (docker_run && looks_llm) is_docker_llm = true;
-            else if (args.size() >= 2 && basename_of(args[0]) == "strata" &&
+            else if (args.size() >= 2 &&
+                     (basename_of(args[0]) == "strata" ||
+                      basename_of(args[0]).rfind("strata-", 0) == 0) &&   // v2.3+: движки strata-inkling и т.п.
                      raw.find("--serve") != std::string::npos &&
-                     raw.find("--pack") != std::string::npos)
+                     (raw.find("--pack") != std::string::npos ||
+                      raw.find("--native") != std::string::npos))         // инклинг: --serve --native …strata
                 is_strata = true;   // 'strata --serve --pack … --native …gguf' — порт НЕ в cmdline
             else continue;
         }
@@ -1632,6 +1830,7 @@ void Collector::collect_llm() {
         llm.port = port;
         llm.engine = is_strata ? "strata" : "llama";   // v2.2: заголовок панели
         llm.model_name = model.empty() ? "(\u0431\u0435\u0437 \u0438\u043c\u0435\u043d\u0438)" : model;
+        const std::string metka_modeli = llm.model_name;   // v2.4: podpis dlya sobytij
         llm.ctx_limit = ctx_limit;
 
         // v1.7: лог-файл из cmdline: --log / -l / LOG_FILE рядом с -m (basename → cwd процесса)
@@ -1664,8 +1863,8 @@ void Collector::collect_llm() {
         if (!log_path.empty()) {
             if (!strata_engine_log.empty()) {
                 StrataStates& ds = strata_states[strata_engine_log];
-                update_llm_log(ds.eng, strata_engine_log);
-                if (!strata_server_log.empty()) update_llm_log(ds.srv, strata_server_log);
+                update_llm_log(ds.eng, strata_engine_log, metka_modeli, port);
+                if (!strata_server_log.empty()) update_llm_log(ds.srv, strata_server_log, metka_modeli, port);
                 LlmLogState& e = ds.eng; LlmLogState& v = ds.srv;
                 // v2.2i (Шеф 02.11): ctx — по свежести источника, а НЕ max(). Старый max()
                 // вечно держал завышенное значение server-лога (бывший пик «of Y»),
@@ -1699,7 +1898,7 @@ void Collector::collect_llm() {
                 s.moe_vram_free_mib = (e.moe_vram_free_mib > 0) ? e.moe_vram_free_mib : v.moe_vram_free_mib;
             } else {
                 LlmLogState& sref = log_states[log_path];
-                update_llm_log(sref, log_path);
+                update_llm_log(sref, log_path, metka_modeli, port);
                 s = sref;
             }
             have_state = true;
@@ -1761,4 +1960,55 @@ void Collector::collect_llm() {
     // эмбеддинги (маленький ctx) — за ними; устойчивый порядок (без прыжков по активности)
     std::stable_sort(llms.begin(), llms.end(),
                      [](const LLMStats& a, const LLMStats& b) { return a.ctx_limit > b.ctx_limit; });
+    // v2.4: слежение по api за службами, которые не находятся по строке процесса
+    // (роутер 8091, nvrview 8092 и всё, что записано в файле правил «следим»)
+    for (const auto& w : g_spec.watch) {
+        bool uzhe_est = false;
+        for (const auto& l : llms) if (l.port == w.port) { uzhe_est = true; break; }
+        if (uzhe_est) continue;
+        std::string url = "http://127.0.0.1:" + std::to_string(w.port) + w.api;
+        std::string telo, osh;
+        LLMStats l;
+        l.port = w.port;
+        l.engine = "service";   // v2.4 (Шеф 08.12 12:2x): в sysmon подписи по-английски
+        l.model_name = w.name;
+        int kod = 0;
+        if (http_get(url, telo, osh, &kod)) {
+            l.active = "idle";   // отвечает, чисел пока нет
+            int razobrannye_polya = 0;
+            if (!g_spec.api_fields.empty()) {
+                jsonmini::JVal koren;
+                jsonmini::JParser parser(telo);
+                if (parser.parse(koren) && koren.t == jsonmini::JVal::OBJ) {
+                    for (const auto& para : g_spec.api_fields) {
+                        double zn = json_put_ponem(koren, para.first);
+                        if (zn >= 0) { stats_put(l, para.second, zn); razobrannye_polya++; }
+                    }
+                }
+            }
+            if (razobrannye_polya > 0) l.active = "up";   // отвечает и даёт числа
+        } else if (kod >= 400 && kod < 500) {
+            l.active = "unknown";   // порт жив, но наш путь ему не подходит (4xx)
+        } else {
+            l.active = "down";      // соединения не было вовсе — показываем как есть
+        }
+        // состояние — только числом, цвет ему подбирает панель (слов в sysmon нет)
+        l.state = (l.active == "up") ? 1 : (l.active == "idle") ? 2 : (l.active == "unknown") ? 3 : 4;
+        llms.push_back(l);
+    }
+
+    // v2.4: появление и исчезновение модели — событием, даже если движок не печатает
+    // строк запроса (инклинг: в журнале только «engine started»)
+    {
+        std::map<int, std::string> nyne;
+        for (const auto& l : llms) nyne[l.port] = l.model_name;
+        for (const auto& para : nyne)
+            if (!g_seen_models.count(para.first))
+                sysmon_event("модель_появилась", para.first, para.second, "порт заговорил");
+        for (const auto& para : g_seen_models)
+            if (!nyne.count(para.first))
+                sysmon_event("модель_исчезла", para.first, para.second, "процесса с таким портом больше нет");
+        g_seen_models = nyne;
+    }
+
 }

@@ -14,6 +14,10 @@ struct TuiState {
     bool remote_ok = false;    // данные remote получены
     double remote_fetch_wall = 0;   // v2.0: epoch-время последней удачной выборки —
                                     // по нему «тикают» часы и uptime remote
+    // v2.4 (Шеф 08.12 12:0x, телега/веб): кадры выше терминала — прокрутка
+    int scroll = 0;          // верхняя видимая строка кадра
+    int kadr_strok = 0;      // сколько строк в кадре всего
+    int okno_strok = 0;      // сколько строк влезает в терминал
 };
 
 void tui_init();
@@ -21,6 +25,7 @@ void tui_shutdown();
 
 // Отрисовать кадр и ждать до st.interval секунд (или нажатия клавиши).
 // false — выйти. Клавиши: q/ESC/Ctrl+C — выход, r/пробел — пауза,
+// ↑/↓ и PgUp/PgDn и Home/End — прокрутка кадра (v2.4),
 // m — режим показа remote (снизу/справа/отключено).
 // remote — nullptr или st.remote_addr пуст — remote не показывать.
 // fast_refresh (v2.0) — вызывается каждые ~0.5 с между кадрами (суб-рефреш

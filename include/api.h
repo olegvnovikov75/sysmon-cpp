@@ -33,4 +33,8 @@ private:
 // Клиент: GET http://host[:port]/ (порт по умолчанию API_PORT_DEFAULT) → Collector
 bool fetch_remote(const std::string& hostport, Collector& out, std::string& err);
 
+// v2.4: простой GET одной строкой ответа — для мерки по api самой модели (не снимок sysmon)
+bool http_get(const std::string& url, std::string& telo, std::string& osh,
+              int* kod_otveta = nullptr);   // v2.4: нужен код ответа — по нему цвет состояния
+
 #endif // API_H

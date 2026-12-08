@@ -18,6 +18,8 @@ struct Colors {
     const char* yel = "";
     const char* grn = "";
     const char* cyn = "";
+    const char* gry = "";
+    const char* blk = "";
     const char* rst = "";
 };
 
@@ -25,6 +27,7 @@ Colors colors_init() {
     Colors c;
     if (isatty(1)) {
         c.bold = "\e[1m"; c.dim = "\e[2m"; c.red = "\e[31m";
+        c.gry = "\e[90m"; c.blk = "\e[30m";
         c.yel = "\e[33m"; c.grn = "\e[32m"; c.cyn = "\e[36m"; c.rst = "\e[0m";
     }
     return c;
@@ -175,6 +178,8 @@ void render_text(const Collector& c) {
     if (!c.llms.empty()) {
         hr();
         for (const auto& l : c.llms) {
+            // v2.4 (Шеф 08.12): службы — не модели, печатаются ниже отдельным списком
+            if (l.engine == "service") continue;
             // v2.2 (Шеф 02.11): Strata подписывается своим именем, llama остаётся LLM
             const char* eng = (l.engine == "strata") ? "Strata" : "LLM";
             if (l.ctx_percent >= 0)
@@ -237,6 +242,24 @@ void render_text(const Collector& c) {
                        rt > 0 ? (" (" + std::to_string((int)(l.rss_gb / rt * 100)) + "% of RAM)").c_str() : "",
                        swp,
                        st > 0 ? (" (" + std::to_string((int)(swp / st * 100)) + "% of swap)").c_str() : "");
+            }
+        }
+        // v2.4 (Шеф 08.12 12:0x): «Службы» — отдельным списком, одной строкой:
+        // «ip:порт — название · состояние»
+        {
+            bool est_sluzhba = false;
+            for (const auto& l : c.llms) if (l.engine == "service") { est_sluzhba = true; break; }
+            if (est_sluzhba) {
+                printf("  %sServices:%s\n", col.bold, col.rst);
+                for (const auto& l : c.llms) {
+                    if (l.engine != "service") continue;
+                    std::string ad = (ip.empty() ? std::string("127.0.0.1") : ip);
+                    // состояние — цветом, слов нет (Слово Шефа 08.12 12:2x)
+                    const char* cr = (l.state == 1) ? col.grn : (l.state == 2) ? col.cyn
+                                 : (l.state == 3) ? col.gry : col.blk;
+                    printf("  %s\u25cf%s %s:%-5d \u2014 %s\n", cr, col.rst, ad.c_str(), l.port,
+                           l.model_name.empty() ? "---" : l.model_name.c_str());
+                }
             }
         }
     }

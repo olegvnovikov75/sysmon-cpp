@@ -210,6 +210,15 @@ std::string now_str() {
 // v2.0: кредит — внизу, в футере (в шапке больше не рисуется)
 // v2.2g (Шеф 02.11 14:53): подпись — ОТДЕЛЬНОЙ строкой под подсказкой клавиш,
 // в одну строку с подсказкой она не читалась.
+static attr_t tsvet_sostoyaniya(int st) {   // v2.4: палитра состояний службы
+    switch (st) {
+        case 1: return COLOR_PAIR(2);    // зелёный
+        case 2: return COLOR_PAIR(5);    // синий
+        case 3: return COLOR_PAIR(6);    // серый
+        default: return COLOR_PAIR(7);   // чёрный
+    }
+}
+
 static const std::string CREDIT = " Designed: Chief (man), Gaechka, Chip (Openclaw)";
 static const std::string CREDIT_SHORT = " Des.: Chief (man), Gaechka, Chip (Openclaw)";
 
@@ -617,7 +626,10 @@ std::vector<std::vector<Seg>> build_frame(const Collector& c, const FrameOpts& o
     }
 
     // LLM — сразу за GPU; главная модель первой (сортировка в collect_llm: ctx DESC)
+    // v2.4 (Шеф 08.12 12:0x): службы токенов не дают — это не модели, в этом боксе
+    // их не рисуем; отдельный бокс «Службы» идёт после моделей и перед сенсорами
     for (const auto& l : c.llms) {
+        if (l.engine == "service") continue;
         box_sep(f);
         // v2.2 (Шеф 02.11): Strata подписывается своим именем, llama остаётся LLM
         box_top(f, (l.engine == "strata" ? "Strata : " : "LLM : ") +
@@ -629,6 +641,22 @@ std::vector<std::vector<Seg>> build_frame(const Collector& c, const FrameOpts& o
             else
                 desc.push_back({"ctx", C_TXT});
             bar_row(f, desc, l.ctx_percent, "%");
+        }
+        // v2.3+ (Шеф 30.11): малые модели (RAM < 10 ГБ) — сокращённый блок:
+        // шапка + ctx + одна строка «decode … RAM-бар». Детали (кэш, спеки,
+        // префилл, таск) для них не нужны.
+        if (l.engine != "strata" && l.rss_gb >= 0 && l.rss_gb < 10.0) {
+            std::vector<Seg> row;
+            char gb[48];
+            if (l.gen_tps > 0) snprintf(gb, sizeof(gb), "decode gen.%6s t/s", fmt1(l.gen_tps).c_str());
+            else snprintf(gb, sizeof(gb), "decode gen.   —   t/s");
+            row.push_back({gb, l.active == "gen" ? C_ACT : C_TXT});
+            char rb[24]; snprintf(rb, sizeof(rb), "      RAM %4.1fG", l.rss_gb);
+            row.push_back({rb, C_TXT});
+            double p = (c.ram.total_gb > 0) ? l.rss_gb / c.ram.total_gb * 100.0 : -1.0;
+            add_bar(row, p, 10);
+            box_row(f, row);
+            continue;
         }
         bar_row(f, {{"cache reuse", C_TXT}}, l.cache_reuse_percent, "%", true);
         bar_row(f, {{"spec accept", C_TXT}}, l.spec_accept_percent, "%", true);
@@ -673,6 +701,30 @@ std::vector<std::vector<Seg>> build_frame(const Collector& c, const FrameOpts& o
             moe_compact(f, l);
         // v2.2: RAM/своп процесса модели; v2.2d — два бара в одну строку (не для Strata)
         mem_bars(f, l, c.ram);
+    }
+
+    // v2.4 (Шеф 08.12 12:0x): «Службы» — отдельным боксом, одной строкой в столбик:
+    // «ip:порт — название · состояние». Формат строки задал Шеф.
+    {
+        bool est_sluzhba = false;
+        for (const auto& l : c.llms) if (l.engine == "service") { est_sluzhba = true; break; }
+        if (est_sluzhba) {
+            box_sep(f);
+            box_top(f, "Services");   // v2.4 (Шеф 08.12 12:2x): заголовки боксов — по-английски
+            std::string ip = o.title;   // кадр строится для своей машины: заголовок и есть её ip
+            for (const auto& l : c.llms) {
+                if (l.engine != "service") continue;
+                // индикатор — цветом, без слов (Слово Шефа 08.12 12:2x):
+                // 1 зелёный — отвечает и даёт числа · 2 синий — отвечает, чисел нет
+                // 3 серый — порт жив, но путь не подходит · 4 чёрный — не отвечает
+                std::vector<Seg> row;
+                row.push_back({"\u25cf ", tsvet_sostoyaniya(l.state)});
+                row.push_back({(ip.empty() ? std::string("127.0.0.1") : ip) + ":" +
+                               std::to_string(l.port), C_TXT});
+                row.push_back({" \u2014 " + (l.model_name.empty() ? std::string("---") : l.model_name), C_TXT});
+                box_row(f, row);
+            }
+        }
     }
 
     // Sensors — hwmon-датчики кроме CPU/GPU (NVMe, сетевые PHY/MAC, ...)
@@ -829,8 +881,16 @@ static const char* mode_name(int mode) {
 }
 
 std::string footer_extra(const TuiState& st) {
-    if (st.remote_addr.empty()) return "";
-    return std::string("   m — remote: ") + mode_name(st.remote_mode);
+    std::string s;
+    if (!st.remote_addr.empty()) s += std::string("   m — remote: ") + mode_name(st.remote_mode);
+    if (st.kadr_strok > st.okno_strok) {
+        char buf[64];
+        int niz = st.scroll + st.okno_strok;
+        if (niz > st.kadr_strok) niz = st.kadr_strok;
+        snprintf(buf, sizeof(buf), "   \u2191\u2193 — прокрутка %d\u2013%d/%d", st.scroll + 1, niz, st.kadr_strok);
+        s += buf;
+    }
+    return s;
 }
 
 // футер: ПРЕЖДЕ подсказка клавиш, ПОД НЕЙ отдельной строкой подпись авторов.
@@ -876,6 +936,7 @@ void tui_init() {
     init_pair(4, COLOR_RED, -1);
     init_pair(5, COLOR_CYAN, -1);
     init_pair(6, 240, -1);  // серый трек бара (видимый на тёмном фоне)
+    init_extended_pair(7, 16, -1);  // v2.4: чёрный —служба не отвечает
     init_gradient();
 }
 
@@ -925,11 +986,24 @@ bool tui_frame(const Collector& local, const Collector* remote, TuiState& st,
             }
         }
         erase();
-        // футер — ДВЕ строки (клавиши + подпись); в очень низком терминале остаётся одна
+        // футер — ДВЕ строки (клавиши + подпись); в очень низкий терминал кадр
+        // целиком не влезает — v2.4: ниже футера остаётся окно, кадр в нём прокручивается
+        // клавишами ↑/↓, PgUp/PgDn, Home/End (просьба Шефа 08.12: «диски не влезают»)
         int flines = (LINES >= 5) ? 2 : 1;
         int ymax = LINES - flines;
-        for (int y = 0; y < (int)frame.size() && y < ymax; y++)
-            draw_line(y, frame[y], full);
+        if (ymax < 1) ymax = 1;
+        int vsadke = (int)frame.size();
+        st.kadr_strok = vsadke;
+        st.okno_strok = ymax;
+        int predel = vsadke - ymax;
+        if (predel < 0) predel = 0;
+        if (st.scroll > predel) st.scroll = predel;
+        if (st.scroll < 0) st.scroll = 0;
+        for (int y = 0; y < ymax; y++) {
+            int istochnik = st.scroll + y;
+            if (istochnik >= vsadke) break;
+            draw_line(y, frame[istochnik], full);
+        }
         draw_footer(st, full, flines);
         refresh();
         curs_set(0);   // курсор может «проявляться» на некоторых терминалах — прячем каждый кадр
@@ -977,6 +1051,19 @@ bool tui_frame(const Collector& local, const Collector* remote, TuiState& st,
                 if (!st.remote_addr.empty()) st.remote_mode = (st.remote_mode + 2) % 3;
                 draw_all();
                 break;
+            // v2.4 (Шеф 08.12): прокрутка кадра — кадр выше терминала, диски не влезали
+            case KEY_UP:    case 'k': case 'K': case 0x0435 /* е = k (рус.) */:
+                st.scroll -= 1; draw_all(); break;
+            case KEY_DOWN:  case 'j': case 'J': case 0x043E /* о = j (рус.) */:
+                st.scroll += 1; draw_all(); break;
+            case KEY_PPAGE:
+                st.scroll -= std::max(1, st.okno_strok - 1); draw_all(); break;
+            case KEY_NPAGE:
+                st.scroll += std::max(1, st.okno_strok - 1); draw_all(); break;
+            case KEY_HOME:
+                st.scroll = 0; draw_all(); break;
+            case KEY_END:
+                st.scroll = 1000000; draw_all(); break;   // draw_all сам поставит предел
             default: break;
         }
     }

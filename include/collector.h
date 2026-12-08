@@ -7,6 +7,7 @@
 #include <deque>
 #include <cstdint>
 #include <tuple>
+#include "parse_spec.h"
 
 struct CPUStats {
     double usage = 0.0;
@@ -108,6 +109,10 @@ struct LLMStats {
     int task_n_live = 0;                // v1.12: живой n_t текущей задачи (прогресс префилла + n_gen)
     bool task_live = false;             // v1.12: задача идёт прямо сейчас (строка жёлтая)
     std::string active;                 // v2.0: "gen" | "prefill" | "" — что модель делает СЕЙЧАС
+    // v2.4 (Шеф 08.12 12:2x): состояние службы из слежения по api — ЦВЕТОМ, без слов:
+    // 0 = нет данных, 1 = отвечает и даёт числа, 2 = отвечает, чисел нет,
+    // 3 = порт жив, но наш путь ему не подходит (4xx), 4 = не отвечает
+    int state = 0;
     // v2.1: RSS/VmSwap процесса модели (/proc/PID/status; -1 = недоступно, напр. root-контейнер)
     double rss_gb = -1.0;
     double swap_gb = -1.0;
@@ -174,6 +179,12 @@ private:
 
     static double cpu_temperature();
 };
+
+// v2.4: файл правил разбора и кольцо событий разбора
+void sysmon_set_spec_path(const std::string& put);
+const std::deque<SysEvent>& sysmon_events();
+const ParseSpec& sysmon_spec();
+void sysmon_event(const std::string& vid, int port, const std::string& model, const std::string& podrobnosti);
 
 // v2.0: основной IPv4 машины (UDP-connect трюк без отправки пакетов; peer —
 // желаемый адрес назначения, пустой → дефолтный маршрут; fallback — getaddrinfo)

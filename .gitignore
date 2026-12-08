@@ -1,5 +1,4 @@
 obj/
 sysmon
-Chip_plan.md
-chip_log.md
 sysmon.bak-*
+*.o
