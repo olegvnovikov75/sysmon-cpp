@@ -44,7 +44,15 @@ bool spec_load(const std::string& path, ParseSpec& out) {
     std::ifstream f(path);
     if (!f.is_open()) { out.osh = "файла правил нет: " + path; return false; }
     std::stringstream ss;
-    ss << f.rdbuf();
+    // Чтение целиком может бросить исключение filebuf, если файл исчез во время
+    // чтения; правила не должны ронять надзор - просто отказываемся от файла.
+    try {
+        ss << f.rdbuf();
+    } catch (const std::exception&) {
+        out.osh = "файл правил не прочитался: " + path;
+        return false;
+    }
+    if (ss.str().empty()) { out.osh = "файл правил пуст: " + path; return false; }
     std::string body = ss.str();
 
     jsonmini::JVal root;

@@ -52,6 +52,7 @@ std::string collector_to_json(const Collector& c) {
     j += "\"ip\":\"" + jesc(c.ip) + "\",";                    // v2.0: основной IPv4 машины
     j += "\"ts\":\"" + jesc(c.ts) + "\",";
     j += "\"uptime_s\":" + jnum(c.uptime_s) + ",";
+    j += "\"sboev_chteniya\":" + std::to_string(c.sboev_chteniya) + ",",
 
     j += "\"cpu\":{";
     j += "\"usage\":" + jnum(c.cpu.usage) + ",";

@@ -2,3 +2,5 @@ obj/
 sysmon
 sysmon.bak-*
 *.o
+*.bak-*
+!sysmon-*.bak-*

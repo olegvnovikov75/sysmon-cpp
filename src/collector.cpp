@@ -32,6 +32,8 @@ inline ssize_t readlink(const char*, char*, size_t) { return -1; }
 #endif
 #include <dirent.h>
 #include <unistd.h>
+#include <fcntl.h>   // v2.4b: open/read для файлов процесса (без исключений из буфера ifstream)
+#include <cerrno>
 #include <ctime>
 #include <curl/curl.h>
 #ifdef _WIN32
@@ -58,10 +60,52 @@ static std::string basename_of(const std::string& p) {
     return (i == std::string::npos) ? p : p.substr(i + 1);
 }
 
+// v2.4b: безопасное чтение небольших файлов (/proc/<pid>/..., /sys/..., /proc/... ).
+// Если процесс умер во время чтения, ядро отвечает ESRCH («Нет такого процесса»), и
+// std::ifstream бросает исключение прямо из своего буфера (basic_filebuf::underflow).
+// Без страховки это рвёт весь мониторинг: необработанное исключение = аварийный останов.
+// Чтение через open/read ошибку не бросает: просто возвращает недочитанные данные.
+static bool read_small_file(const std::string& path, std::string& out) {
+    out.clear();
+#ifdef _WIN32
+    try {
+        std::ifstream f(path, std::ios::binary);
+        if (!f.is_open()) return false;
+        out.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    } catch (const std::exception&) { return false; }
+#else
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[8192];
+    for (;;) {
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) { out.append(buf, (size_t)n); if (out.size() > 4u * 1024u * 1024u) break; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;                       // 0 = конец файла, ошибка = берём то, что прочитано
+    }
+    ::close(fd);
+#endif
+    return true;
+}
+
+// v2.4b: тот же подход, но сразу построчно (как читали ifstream + getline)
+static bool read_lines(const std::string& path, std::vector<std::string>& lines) {
+    std::string raw;
+    if (!read_small_file(path, raw)) return false;
+    lines.clear();
+    std::string cur;
+    for (char c : raw) {
+        if (c == '\n') { lines.push_back(cur); cur.clear(); }
+        else if (c != '\r') cur += c;
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    return true;
+}
+
 static bool read_first_line(const std::string& path, std::string& out) {
-    std::ifstream f(path);
-    if (!f.is_open()) return false;
-    std::getline(f, out);
+    std::vector<std::string> lines;
+    if (!read_lines(path, lines) || lines.empty()) return false;
+    out = lines[0];
     return true;
 }
 
@@ -493,12 +537,12 @@ static void apply_moe_line(LlmLogState& s, const std::string& l) {
 static bool read_status_vm(long pid, double& rss_gb, double& swap_gb) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%ld/status", pid);
-    std::ifstream f(path);
-    if (!f.is_open()) return false;
-    std::string line;
+    // v2.4b: построчно безопасным чтением - процесс мог умереть между списком и чтением
+    std::vector<std::string> lines;
+    if (!read_lines(path, lines)) return false;
     bool ok = false;
     rss_gb = -1.0; swap_gb = -1.0;
-    while (std::getline(f, line)) {
+    for (const std::string& line : lines) {
         if (line.rfind("VmRSS:", 0) == 0) { rss_gb = parse_num_at(line, 0) / (1024.0 * 1024.0); ok = true; }
         else if (line.rfind("VmSwap:", 0) == 0) { swap_gb = parse_num_at(line, 0) / (1024.0 * 1024.0); }
     }
@@ -513,9 +557,11 @@ static bool read_status_vm(long pid, double& rss_gb, double& swap_gb) {
 static std::string cgroup_of(long pid) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%ld/cgroup", pid);
-    std::ifstream f(path);
-    std::string line, best;
-    while (std::getline(f, line)) {
+    // v2.4b: безопасное построчное чтение (файл процесса мог исчезнуть в середине чтения)
+    std::vector<std::string> lines;
+    if (!read_lines(path, lines)) return "";
+    std::string best;
+    for (const std::string& line : lines) {
         size_t c = line.find(':');
         if (c == std::string::npos) continue;
         std::string p = trim(line.substr(c + 1));
@@ -804,20 +850,30 @@ static void update_llm_log(LlmLogState& s, const std::string& path,
 
 
 void Collector::collect() {
-    collect_cpu();
-    collect_ram();
-    collect_gpu();
-    collect_sensors();
-    collect_disks();
-    collect_net();
-    collect_llm();
+    // Разделы собираются по одному и каждый закрывается своим try: файл в /proc
+    // может исчезнуть прямо во время чтения (ошибка filebuf underflow, ESRCH),
+    // и прежде это обрывало надзор аварийно. Теперь раздел просто пропускается,
+    // а число пропусков видно в поле sboev_chteniya.
+    auto sdelat = [this](void (Collector::*funkciya)()) {
+        try { (this->*funkciya)(); }
+        catch (const std::exception&) { ++sboev_chteniya; }
+        catch (...) { ++sboev_chteniya; }
+    };
+    sdelat(&Collector::collect_cpu);
+    sdelat(&Collector::collect_ram);
+    sdelat(&Collector::collect_gpu);
+    sdelat(&Collector::collect_sensors);
+    sdelat(&Collector::collect_disks);
+    sdelat(&Collector::collect_net);
+    sdelat(&Collector::collect_llm);
 
     // метаданные снимка
     char hb[256] = "";
     gethostname(hb, sizeof(hb) - 1);
     host = hb[0] ? hb : "localhost";
     ip = primary_ip("");   // v2.0
-    { std::ifstream f("/proc/uptime"); f >> uptime_s; }
+    try { std::ifstream f("/proc/uptime"); f >> uptime_s; }
+    catch (const std::exception&) { ++sboev_chteniya; }
     time_t t = time(nullptr);
     char tb[32];
     strftime(tb, sizeof(tb), "%d.%m.%Y %H:%M:%S", localtime(&t));
@@ -827,9 +883,14 @@ void Collector::collect() {
 // v2.0: суб-рефреш TUI (каждые ~0.5 с): только дешёвые быстрые источники,
 // реалтайв загрузки ядер и LLM-метрик; GPU/диски/сеть — на полном цикле
 void Collector::collect_fast() {
-    collect_cpu();
-    collect_net();
-    collect_llm();
+    auto sdelat = [this](void (Collector::*funkciya)()) {
+        try { (this->*funkciya)(); }
+        catch (const std::exception&) { ++sboev_chteniya; }
+        catch (...) { ++sboev_chteniya; }
+    };
+    sdelat(&Collector::collect_cpu);
+    sdelat(&Collector::collect_net);
+    sdelat(&Collector::collect_llm);
 }
 
 // ---------- CPU ----------
@@ -1602,9 +1663,10 @@ static void listen_inode_ports(std::map<std::string, int>& out) {   // fd-клю
 static long ppid_of(long pid) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%ld/status", pid);
-    std::ifstream f(path);
-    std::string line;
-    while (std::getline(f, line))
+    // v2.4b: безопасное чтение: умерший процесс давал ESRCH и необработанное исключение
+    std::vector<std::string> lines;
+    if (!read_lines(path, lines)) return 0;
+    for (const std::string& line : lines)
         if (line.rfind("PPid:", 0) == 0) return atol(line.c_str() + 5);
     return 0;
 }
@@ -1707,9 +1769,10 @@ void Collector::collect_llm() {
 
         char path[256];
         snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
-        std::ifstream f(path, std::ios::binary);
-        if (!f.is_open()) continue;
-        std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        // v2.4b: сплошное чтение через open/read: процесс мог умереть между readdir и чтением,
+        // ifstream в таком случае бросал исключение из буфера и рвал весь обход
+        std::string raw;
+        if (!read_small_file(path, raw)) continue;
 
         // разбить на аргументы
         std::vector<std::string> args;

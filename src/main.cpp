@@ -147,8 +147,16 @@ int main(int argc, char* argv[]) {
         fflush(stdout);
         Collector c;
         while (g_running) {
-            c.collect();
-            srv.set_snapshot(collector_to_json(c));
+            // v2.4b: страховка кадра - сборщик не должен ронять сервер ни при каком
+            // внутреннем сбое (умерший процесс, испарившийся файл, сбой чтения)
+            try {
+                c.collect();
+                srv.set_snapshot(collector_to_json(c));
+            } catch (const std::exception& e) {
+                if (getenv("SYSMON_DEBUG")) fprintf(stderr, "[sysmon] кадр: %s\n", e.what());
+            } catch (...) {
+                if (getenv("SYSMON_DEBUG")) fprintf(stderr, "[sysmon] кадр: неизвестный сбой\n");
+            }
             // сон мелкими шагами — чтобы Ctrl+C/SIGTERM отработал быстро
             for (int i = 0; i < interval * 10 && g_running; i++)
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -170,7 +178,15 @@ int main(int argc, char* argv[]) {
         int retries = 0;   // v1.9: при неудачном старте — повтор каждые ~2с до успеха (директива Шефа: данные доступны автоматически)
         while (g_running) {
             if (!st.paused) {
-                c.collect();
+                // v2.4b: страховка кадра TUI - сбой сбора (умерший процесс, испарившийся
+                // файл) не должен ронять окно: кадр пропускаем, мониторинг продолжается
+                try {
+                    c.collect();
+                } catch (const std::exception& e) {
+                    if (getenv("SYSMON_DEBUG")) fprintf(stderr, "[sysmon] кадр: %s\n", e.what());
+                } catch (...) {
+                    if (getenv("SYSMON_DEBUG")) fprintf(stderr, "[sysmon] кадр: неизвестный сбой\n");
+                }
                 if (!ip.empty()) {
                     std::string err;
                     bool ok = fetch_remote(ip, remote, err);
@@ -185,8 +201,22 @@ int main(int argc, char* argv[]) {
                 }
             }
             // v2.0: суб-рефреш каждые ~0.5 с — ядра CPU и LLM-метрики в реальном времени
-            if (!tui_frame(c, st.remote_addr.empty() ? nullptr : &remote, st,
-                           [&c]() { c.collect_fast(); })) break;
+            // v2.4b: кадр окна тоже под страховкой: сбой мерки внутри отрисовки
+            // (испарившийся файл) не должен ронять мониторинг
+            bool risovat = true;
+            try {
+                risovat = tui_frame(c, st.remote_addr.empty() ? nullptr : &remote, st,
+                                    [&c]() {
+                                        // v2.4b: суб-рефреш тоже под страховкой - сбой мерки не рвёт окно
+                                        try { c.collect_fast(); }
+                                        catch (const std::exception&) {} catch (...) {}
+                                    });
+            } catch (const std::exception& e) {
+                if (getenv("SYSMON_DEBUG")) fprintf(stderr, "[sysmon] кадр окна: %s\n", e.what());
+            } catch (...) {
+                if (getenv("SYSMON_DEBUG")) fprintf(stderr, "[sysmon] кадр окна: неизвестный сбой\n");
+            }
+            if (!risovat) break;
         }
         tui_shutdown();
         if (getenv("SYSMON_DEBUG")) fprintf(stderr, "[sysmon] endwin done\n");
