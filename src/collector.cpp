@@ -1701,8 +1701,40 @@ static std::string fd_engine_log(long pid) {
         if (n <= 0) continue;
         tb[n] = '\0';
         std::string t(tb);
-        if (t.find("/launch/") != std::string::npos &&
-            t.find(".engine.log") != std::string::npos) return t;
+        // v2.5:engine-лог живёт не только в /launch/ (serve.server с --config пишет куда
+        // скажут); если имя кончается на .engine.log — это он, откуда бы ни лежал
+        if (t.size() > 11 && t.compare(t.size() - 11, 11, ".engine.log") == 0) return t;
+    }
+    return "";
+}
+
+// v2.5: serve.server со старым control не пишет launch-JSON; дескриптор запуска —
+// его --config. Ищем --config у предков процесса движка (до 6 уровней).
+static std::string arg_value(const std::vector<std::string>& args, const std::vector<std::string>& names);
+static std::string ancestor_config_path(long pid) {
+    long cur = pid;
+    for (int hop = 0; hop < 6 && cur > 1; hop++) {
+        cur = ppid_of(cur);
+        std::string raw;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%ld/cmdline", cur);
+        if (!read_small_file(path, raw) || raw.find("--config") == std::string::npos) continue;
+        std::vector<std::string> args;
+        std::string cur_ar;
+        for (char c : raw) {
+            if (c == '\0') { if (!cur_ar.empty()) { args.push_back(cur_ar); cur_ar.clear(); } }
+            else cur_ar += c;
+        }
+        if (!cur_ar.empty()) args.push_back(cur_ar);
+        std::string cfg = arg_value(args, {"--config"});
+        if (cfg.empty()) continue;
+        if (cfg[0] != '/') {
+            char dir[64], tb[512];
+            snprintf(dir, sizeof(dir), "/proc/%ld/cwd", cur);
+            ssize_t n = readlink(dir, tb, sizeof(tb) - 1);
+            if (n > 0) { tb[n] = '\0'; cfg = std::string(tb) + "/" + cfg; }
+        }
+        return cfg;
     }
     return "";
 }
@@ -1886,6 +1918,30 @@ void Collector::collect_llm() {
                 if (!packv.empty()) packv = basename_of(packv);
                 auto it = by_pack.find(packv);
                 if (it != by_pack.end()) meta = &it->second;
+            }
+            if (!meta) {
+                // v2.5: запуск serve.server через --config (старый control) не пишет
+                // launch-JSON; читаем справочные поля из самого конфига запуска
+                static std::map<std::string, StrataLaunchMeta> by_cfg;
+                static double cfg_ts = -1e18;
+                if (nowm - cfg_ts > 30.0) { cfg_ts = nowm; by_cfg.clear(); }
+                std::string cfg = ancestor_config_path(pid);
+                if (!cfg.empty()) {
+                    auto it = by_cfg.find(cfg);
+                    if (it == by_cfg.end()) {
+                        StrataLaunchMeta m;
+                        std::ifstream jf(cfg);
+                        if (jf.is_open()) {
+                            std::string jc((std::istreambuf_iterator<char>(jf)),
+                                            std::istreambuf_iterator<char>());
+                            json_int_field(jc, "port", m.port);
+                            json_str_field(jc, "log", m.log);
+                            json_str_field(jc, "model_name", m.model);
+                        }
+                        it = by_cfg.emplace(cfg, m).first;
+                    }
+                    if (it->second.port > 0 || !it->second.log.empty()) meta = &it->second;
+                }
             }
             // порт: живой сокет главнее дескриптора (дескриптор может быть от мини-теста)
             if (live_port > 0) port = live_port;
