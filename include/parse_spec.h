@@ -8,6 +8,13 @@
 #include <vector>
 #include <deque>
 
+// v2.5 (задание Дейла 29.12.2026): окно свежести маркеров активности движка —
+// сколько секунд маркер «пошла генерация» / «пошла прогрузка» считается свежим.
+// Значение по умолчанию объявлено ОДНИМ местом здесь; боевое значение читается
+// из файла правил (ключи «окно_гена_сек», «окно_прогрузки_сек»). Не зашивать в код.
+inline constexpr double OKNO_GEN_SEK_DEFAULT = 6.0;
+inline constexpr double OKNO_PREFILL_SEK_DEFAULT = 10.0;
+
 // событие: что произошло с моделью и когда. История событий держится кольцом,
 // кап берётся из файла правил («кап_событий»), по умолчанию 500.
 struct SysEvent {
@@ -47,6 +54,10 @@ struct ParseSpec {
     std::string zona;      // часовой пояс выдачи времени (например «Europe/Moscow»); пусто = машинный
     int event_cap = 500;
     int povtor_sek = 10; // как часто можно писать одно и то же событие об одной модели
+    // v2.5: окно свежести маркеров активности (сек); если ключей в файле правил нет —
+    // значения по умолчанию из этого заголовка
+    double okno_gen_sek = OKNO_GEN_SEK_DEFAULT;
+    double okno_prefill_sek = OKNO_PREFILL_SEK_DEFAULT;
     std::vector<SpecRule> rules;
     std::vector<std::pair<std::string, std::string>> api_fields;  // «engine.max_context» → «ctx_limit»
     std::vector<SpecWatch> watch;

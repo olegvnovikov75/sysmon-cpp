@@ -149,7 +149,7 @@ std::string collector_to_json(const Collector& c) {
         j += "\"last_truncated\":" + std::to_string(l.last_truncated) + ",";
         j += "\"task_live\":" + std::string(l.task_live ? "1" : "0") + ",";      // v1.12
         j += "\"task_n_live\":" + std::to_string(l.task_n_live) + ",";
-        j += "\"active\":\"" + jesc(l.active) + "\",";               // v2.0: "gen"|"prefill"|""
+        j += "\"active\":\"" + jesc(l.active) + "\",";               // v2.0: "gen"|"prefill"; v2.5: +"idle" для движков
         j += "\"rss_gb\":" + jnum(l.rss_gb) + ",";                   // v2.2: RAM/своп процесса модели
         j += "\"swap_gb\":" + jnum(l.swap_gb) + ",";
         j += "\"moe\":\"" + jesc(l.moe) + "\",";                     // v2.2: куда легли эксперты (Strata)

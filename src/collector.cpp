@@ -264,6 +264,16 @@ void sysmon_event(const std::string& vid, int port, const std::string& model, co
 const std::deque<SysEvent>& sysmon_events() { return g_events; }
 const ParseSpec& sysmon_spec() { return g_spec; }
 
+// v2.5: окно свежести маркеров активности — берётся из файла правил разбора
+// (ключи «окно_гена_сек», «окно_прогрузки_сек»); если файла или ключа нет —
+// значение по умолчанию, объявленное одним местом в parse_spec.h
+static double okno_gen_sek() {
+    return (g_spec.okno_gen_sek > 0) ? g_spec.okno_gen_sek : OKNO_GEN_SEK_DEFAULT;
+}
+static double okno_prefill_sek() {
+    return (g_spec.okno_prefill_sek > 0) ? g_spec.okno_prefill_sek : OKNO_PREFILL_SEK_DEFAULT;
+}
+
 // поле по имени: имя → куда положить число. Неизвестное имя = false (правило ничего не ломает)
 // то же для готовой записи модели (мера по api самой модели)
 static bool stats_put(LLMStats& l, const std::string& pole, double zn) {
@@ -740,6 +750,12 @@ static void apply_log_line(LlmLogState& s, const std::string& l, double now,
                 s.last_task++;                     // у Strata нет №task — считаем завершённые запросы
                 s.live_prompt = (int)n;
                 s.live_gen = (gn > 0) ? (int)gn : 0;
+                // v2.5: итоговая строка — момент конца запроса: прогрузка только что шла,
+                // генерация шла, если есть «G generated». Это метки свежести для active
+                // (окно из файла правил): панель честно показывает недавнюю фазу,
+                // а после прорехи — idle, а не пустую строку.
+                s.ts_prefill = now;
+                if (gn > 0) s.ts_gen = now;
             }
             if (ptok > 0) {
                 s.prefill_samples.push_back(ptok);
@@ -770,8 +786,12 @@ static void apply_log_line(LlmLogState& s, const std::string& l, double now,
     }
     // 'thinking: 90 of budget 24576 (max 32768) tokens, 94.7 tok/s, 11 s'
     // 'writing a tool call: exec: 1101 of max 32768 tokens, 90.6 tok/s, 20 s'
+    // v2.5: 'answering: 7951 of max 65536 tokens, 16.3 tok/s, 501 s' — главный живой
+    // маркер генерации Strata (обычный ответ без раздумий стримится только им);
+    // без него панель теряла «gen» на длинном ответе, хотя ядро было занято
     p = l.find("thinking: ");
     if (p == std::string::npos) p = l.find("writing a tool call: ");
+    if (p == std::string::npos) p = l.find("answering: ");
     if (p != std::string::npos) {
         double g = parse_num_at(l, p);
         size_t tsp = l.find("tok/s", p);
@@ -1992,15 +2012,19 @@ void Collector::collect_llm() {
             }
             // v2.0: активная фаза — свежий маркер (tg ~каждые 3 с, prompt processing ~каждые 8 с);
             // если оба свежие — что произошло позже
+            // v2.5: окно свежести не зашито — читается из файла правил разбора
             double now = steady_now();
             double age_g = now - s.ts_gen, age_p = now - s.ts_prefill;
-            bool on_g = age_g < 6.0, on_p = age_p < 10.0;
+            bool on_g = age_g < okno_gen_sek(), on_p = age_p < okno_prefill_sek();
             if (on_g && on_p) llm.active = (age_g <= age_p) ? "gen" : "prefill";
             else if (on_g) llm.active = "gen";
             else if (on_p) llm.active = "prefill";
+            else llm.active = "idle";   // v2.5: маркеров свежих нет — движок говорит «idle»,
+                                        // панель не выдумывает по пустой строке
             // v1.12 (Шеф 27.10): строка задачи обновляется ровно в том же цикле
             // чтения лога, что tg/progress — и красится жёлтым на ходу
-            llm.task_live = !llm.active.empty();
+            // v2.5: «idle» — не живая задача: жёлтым светим только на gen/prefill
+            llm.task_live = (llm.active == "gen" || llm.active == "prefill");
             llm.task_n_live = s.live_prompt + s.live_gen;
         }
 

@@ -70,6 +70,13 @@ bool spec_load(const std::string& path, ParseSpec& out) {
     out.povtor_sek = (int)get_n(root, "повтор_события_сек", 10);
     if (out.povtor_sek < 0) out.povtor_sek = 0;
 
+    // v2.5: окно свежести маркеров активности — из файла правил; нет ключа или число
+    // неправдоподобное — значение по умолчанию из parse_spec.h (оно же в структуре)
+    out.okno_gen_sek = get_n(root, "окно_гена_сек", OKNO_GEN_SEK_DEFAULT);
+    if (out.okno_gen_sek < 0.5 || out.okno_gen_sek > 600) out.okno_gen_sek = OKNO_GEN_SEK_DEFAULT;
+    out.okno_prefill_sek = get_n(root, "окно_прогрузки_сек", OKNO_PREFILL_SEK_DEFAULT);
+    if (out.okno_prefill_sek < 0.5 || out.okno_prefill_sek > 600) out.okno_prefill_sek = OKNO_PREFILL_SEK_DEFAULT;
+
     const jsonmini::JVal* rules = root.find("правила");
     if (rules && rules->t == jsonmini::JVal::ARR) {
         for (const auto& r : rules->arr) {

@@ -21,11 +21,15 @@
 
 static volatile sig_atomic_t g_running = 1;
 
+// v2.5 (задание 29.12.2026): версия объявлена одним местом; печатается в --version
+// и в справке. Прежняя строка версии отсутствовала в выводе — исправлено.
+static const char* SYSMON_VERSION = "2.5";
+
 static void on_signal(int) { g_running = 0; }
 
 static void usage() {
     std::cout <<
-        "sysmon — компактный мониторинг ПК (CPU/RAM/GPU/сеть/диски/LLM)\n"
+        "sysmon " << SYSMON_VERSION << " — компактный мониторинг ПК (CPU/RAM/GPU/сеть/диски/LLM)\n"
         "\n"
         "Использование:\n"
         "  sysmon               TUI, обновление каждые 2 сек\n"
@@ -35,6 +39,8 @@ static void usage() {
         "                       ADDR: 192.168.1.40 или 192.168.1.40:18080\n"
         "  sysmon -h            скрытый режим: JSON-сервер (без TUI)\n"
         "  sysmon -p [N]        порт API (по умолчанию " + std::to_string(API_PORT_DEFAULT) + ")\n"
+        "  sysmon --parse FILE  файл правил разбора (sysmon-parse.json)\n"
+        "  sysmon --version     версия\n"
         "  sysmon --help        эта справка\n"
         "\n"
         "Клавиши (TUI): q/ESC/Ctrl+C — выход, r/пробел — пауза,\n"
@@ -85,6 +91,10 @@ int main(int argc, char* argv[]) {
             }
         } else if (a == "--parse" || a == "-P") {
             if (i + 1 < argc) put_pravil = argv[++i];      // v2.4: файл правил разбора
+        } else if (a == "--version") {
+            // v2.5: версия в выводе бинарника (для приёмки и журналов цеха)
+            std::cout << "sysmon " << SYSMON_VERSION << "\n";
+            return 0;
         } else if (a == "--help") {
             usage();
             return 0;
